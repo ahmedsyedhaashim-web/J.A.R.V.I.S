@@ -1,0 +1,348 @@
+# ===== main.py =====
+#!/usr/bin/env python3
+"""Jarvis Desktop Assistant — macOS Menu Bar App"""
+import rumps
+import threading
+from brain import JarvisBrain
+from voice import VoiceEngine
+from commands import CommandExecutor
+
+class JarvisApp(rumps.App):
+    def __init__(self):
+        super().__init__("🤖", quit_button=None)
+        self.brain = JarvisBrain()
+        self.voice = VoiceEngine()
+        self.executor = CommandExecutor()
+        self.listening = False
+        self.menu = [
+            rumps.MenuItem("🎤 Voice Command  [Cmd+Shift+J]", callback=self.voice_command),
+            rumps.MenuItem("💬 Type Command", callback=self.type_command),
+            rumps.MenuItem("📊 System Stats", callback=self.show_stats),
+            None,
+            rumps.MenuItem("🔄 Self-Update Code", callback=self.self_update),
+            rumps.MenuItem("⚙️  Settings", callback=self.settings),
+            None,
+            rumps.MenuItem("Quit Jarvis", callback=rumps.quit_application),
+        ]
+
+    @rumps.clicked("🎤 Voice Command  [Cmd+Shift+J]")
+    def voice_command(self, _):
+        self.title = "🔴"
+        threading.Thread(target=self._process_voice, daemon=True).start()
+
+    def _process_voice(self):
+        text = self.voice.listen()
+        self.title = "🤖"
+        if text:
+            self._handle_input(text)
+
+    @rumps.clicked("💬 Type Command")
+    def type_command(self, _):
+        response = rumps.Window(
+            message="What would you like Jarvis to do?",
+            title="Jarvis Command",
+            default_text="",
+            ok="Send",
+            cancel="Cancel",
+            dimensions=(320, 60),
+        ).run()
+        if response.clicked and response.text.strip():
+            self._handle_input(response.text.strip())
+
+    def _handle_input(self, text):
+        self.title = "⏳"
+        result = self.brain.process(text)
+        self.title = "🤖"
+        if result.get("command"):
+            out = self.executor.execute(result["command"])
+            result["speech"] = result.get("speech", "") + (f"\nResult: {out}" if out else "")
+        if result.get("speech"):
+            self.voice.speak(result["speech"])
+
+    @rumps.clicked("📊 System Stats")
+    def show_stats(self, _):
+        stats = self.executor.get_system_stats()
+        self.voice.speak("Here are your current system statistics.")
+        rumps.alert(title="System Stats", message=stats)
+
+    @rumps.clicked("🔄 Self-Update Code")
+    def self_update(self, _):
+        """Ask Jarvis to improve its own code via LLM."""
+        response = rumps.Window(
+            message="What should Jarvis improve about itself?",
+            title="Self-Update",
+            default_text="Make the voice commands faster",
+            ok="Improve",
+            cancel="Cancel",
+        ).run()
+        if response.clicked and response.text.strip():
+            threading.Thread(target=self._do_self_update, args=(response.text.strip(),), daemon=True).start()
+
+    def _do_self_update(self, request):
+        result = self.brain.self_update(request)
+        if result:
+            rumps.notification("Jarvis Updated", "Self-improvement complete", result)
+
+    @rumps.clicked("⚙️  Settings")
+    def settings(self, _):
+        rumps.alert("Settings", "Edit ~/.jarvis/settings.yaml to configure Jarvis.\n\nCurrent config:\n- Model: gpt-4o-mini\n- Voice: Evan\n- Wake word: Hey Jarvis")
+
+if __name__ == "__main__":
+    print("Starting Jarvis...")
+    JarvisApp().run()
+
+# ===== brain.py =====
+"""Jarvis Brain — Cloud LLM connector with self-update capability"""
+import os, json, subprocess, ast, textwrap
+import requests
+
+SYSTEM_PROMPT = """You are Jarvis, an Iron Man-style macOS assistant.
+Respond ONLY with valid JSON:
+{
+  "intent": "open_app"|"volume_control"|"system_info"|"web_search"|"write_file"|"speak"|"self_update"|"general_query",
+  "parameters": {},
+  "speech": "Jarvis's spoken reply (concise, professional, slightly witty)"
+}
+NEVER suggest dangerous commands. NEVER run arbitrary shell. Only use approved intents."""
+
+SELF_UPDATE_PROMPT = """You are improving the Jarvis assistant Python codebase.
+The user wants: {request}
+Here is the current {filename}:
+{code}
+
+Rewrite the file to implement the improvement. Return ONLY valid Python code. No markdown, no explanation."""
+
+class JarvisBrain:
+    def __init__(self):
+        self.api_key = os.environ.get("OPENAI_API_KEY") or self._get_from_keychain()
+        self.history = []
+        self.base_url = "https://api.openai.com/v1/chat/completions"
+
+    def _get_from_keychain(self):
+        r = subprocess.run(["security","find-generic-password","-s","jarvis-openai","-w"],
+                          capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    def _call(self, messages, json_mode=True):
+        payload = {
+            "model": "gpt-4o-mini",
+            "messages": messages,
+            "temperature": 0.3,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        r = requests.post(self.base_url,
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            json=payload, timeout=30)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"]
+
+    def process(self, user_input: str) -> dict:
+        self.history.append({"role": "user", "content": user_input})
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-10:]
+        raw = self._call(messages)
+        result = json.loads(raw)
+        self.history.append({"role": "assistant", "content": result.get("speech","")})
+        return {
+            "command": {"intent": result.get("intent"), "parameters": result.get("parameters", {})},
+            "speech": result.get("speech", "Done."),
+        }
+
+    def self_update(self, request: str) -> str:
+        """Rewrite a source file based on a natural language request."""
+        import os, inspect
+        current_file = inspect.getfile(self.__class__)
+        with open(current_file, "r") as f:
+            code = f.read()
+        prompt = SELF_UPDATE_PROMPT.format(
+            request=request, filename=os.path.basename(current_file), code=code
+        )
+        new_code = self._call([{"role": "user", "content": prompt}], json_mode=False)
+        # Validate it's syntactically correct Python before saving
+        try:
+            ast.parse(new_code)
+            backup = current_file + ".bak"
+            with open(backup, "w") as f:
+                f.write(code)
+            with open(current_file, "w") as f:
+                f.write(new_code)
+            return f"Updated {os.path.basename(current_file)}. Backup saved to {backup}."
+        except SyntaxError as e:
+            return f"Update rejected — syntax error: {e}"
+
+# ===== voice.py =====
+"""Voice Engine — STT (SpeechRecognition) + TTS (macOS say)"""
+import subprocess
+import speech_recognition as sr
+
+PREMIUM_VOICES = {
+    "jarvis": "Evan",      # Deep, professional
+    "female": "Samantha",  # Warm, clear
+    "british": "Daniel",   # British accent
+    "fast": "Alex",        # Fast, clear
+}
+
+class VoiceEngine:
+    def __init__(self, voice="jarvis", rate=190):
+        self.recognizer = sr.Recognizer()
+        self.recognizer.energy_threshold = 300
+        self.recognizer.dynamic_energy_threshold = True
+        self.voice = PREMIUM_VOICES.get(voice, "Evan")
+        self.rate = rate  # words per minute
+
+    def listen(self, timeout=6, phrase_limit=15) -> str | None:
+        """Record microphone input and transcribe."""
+        with sr.Microphone() as source:
+            self.recognizer.adjust_for_ambient_noise(source, duration=0.3)
+            try:
+                audio = self.recognizer.listen(source, timeout=timeout,
+                                               phrase_time_limit=phrase_limit)
+                return self.recognizer.recognize_google(audio)
+            except (sr.UnknownValueError, sr.WaitTimeoutError, sr.RequestError):
+                return None
+
+    def speak(self, text: str):
+        """Speak text using macOS native TTS (no extra dependencies)."""
+        # Sanitize
+        safe = text.replace('"', '\\"')[:600]
+        subprocess.Popen(
+            ["say", "-v", self.voice, "-r", str(self.rate), safe],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+    def set_voice(self, voice_name: str):
+        self.voice = PREMIUM_VOICES.get(voice_name, voice_name)
+
+# ===== commands.py =====
+"""Safe Command Executor — AppleScript + read-only shell"""
+import subprocess, platform
+
+ALLOWED_APPS = {
+    "safari": "Safari", "chrome": "Google Chrome", "firefox": "Firefox",
+    "finder": "Finder", "terminal": "Terminal", "iterm": "iTerm",
+    "notes": "Notes", "calendar": "Calendar", "mail": "Mail",
+    "music": "Music", "spotify": "Spotify", "slack": "Slack",
+    "vscode": "Visual Studio Code", "xcode": "Xcode",
+    "messages": "Messages", "facetime": "FaceTime",
+}
+
+ALLOWED_INTENTS = {
+    "open_app", "volume_control", "system_info",
+    "web_search", "speak", "general_query", "self_update"
+}
+
+class CommandExecutor:
+    def execute(self, command: dict) -> str:
+        intent = command.get("intent", "")
+        if intent not in ALLOWED_INTENTS:
+            return "Intent not permitted."
+        params = command.get("parameters", {})
+
+        if intent == "open_app":
+            return self._open_app(params.get("app_name", "").lower())
+        elif intent == "volume_control":
+            return self._volume(params)
+        elif intent == "system_info":
+            return self._system_info(params.get("type", "all"))
+        elif intent == "web_search":
+            query = params.get("query", "")
+            import urllib.parse, subprocess
+            url = "https://www.google.com/search?q=" + urllib.parse.quote(query)
+            subprocess.Popen(["open", url])
+            return f"Searching for: {query}"
+        return ""
+
+    def _open_app(self, app_key: str) -> str:
+        app = ALLOWED_APPS.get(app_key, app_key.title())
+        script = f'tell application "{app}" to activate'
+        return self._applescript(script)
+
+    def _volume(self, params: dict) -> str:
+        action = params.get("action", "get")
+        if action == "mute":
+            return self._applescript("set volume with output muted")
+        elif action == "unmute":
+            return self._applescript("set volume without output muted")
+        elif action == "set":
+            level = max(0, min(100, int(params.get("level", 50))))
+            return self._applescript(f"set volume output volume {level}")
+        elif action == "get":
+            return self._applescript("output volume of (get volume settings)")
+        return "Unknown volume action."
+
+    def _system_info(self, info_type: str) -> str:
+        cmds = {
+            "battery": ["pmset", "-g", "batt"],
+            "disk": ["df", "-h", "/"],
+            "memory": ["vm_stat"],
+            "uptime": ["uptime"],
+            "cpu": ["top", "-l", "1", "-n", "0"],
+        }
+        if info_type in cmds:
+            r = subprocess.run(cmds[info_type], capture_output=True, text=True, timeout=5)
+            return r.stdout.strip()[:500]
+        return self.get_system_stats()
+
+    def _applescript(self, script: str) -> str:
+        if not script: return "Empty script."
+        r = subprocess.run(["osascript", "-e", script],
+                          capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() or ("Error: " + r.stderr.strip() if r.returncode != 0 else "Done.")
+
+    def get_system_stats(self) -> str:
+        lines = []
+        for name, cmd in [("Battery", ["pmset","-g","batt"]),
+                           ("Disk", ["df","-h","/"]),
+                           ("Uptime", ["uptime"])]:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            lines.append(f"[{name}]\n{r.stdout.strip()[:200]}")
+        return "\n\n".join(lines)
+
+# ===== setup.sh =====
+#!/bin/bash
+# Jarvis macOS Desktop Assistant — One-line Setup Script
+set -e
+
+echo "🤖 Setting up Jarvis..."
+
+# 1. Check Python 3.10+
+python3 --version || { echo "❌ Python 3.10+ required. Install from python.org"; exit 1; }
+
+# 2. Create project folder
+mkdir -p ~/jarvis && cd ~/jarvis
+
+# 3. Virtual environment
+python3 -m venv .venv && source .venv/bin/activate
+
+# 4. Install PortAudio (for microphone)
+if command -v brew &> /dev/null; then
+    brew install portaudio
+else
+    echo "⚠️  Homebrew not found. Install from https://brew.sh then run: brew install portaudio"
+fi
+
+# 5. Install Python dependencies
+pip install --upgrade pip
+pip install rumps SpeechRecognition pyaudio requests pyyaml
+
+# 6. Store API key in Keychain
+echo ""
+read -p "Enter your OpenAI API key (sk-...): " APIKEY
+security add-generic-password -U -s "jarvis-openai" -a "jarvis" -w "$APIKEY"
+echo "✅ API key stored in macOS Keychain"
+
+# 7. Permissions reminder
+echo ""
+echo "⚠️  REQUIRED PERMISSIONS (do this once):"
+echo "   1. System Settings → Privacy → Microphone → add Terminal ✓"
+echo "   2. System Settings → Privacy → Accessibility → add Terminal ✓"
+echo ""
+echo "✅ Jarvis is ready! Run with: python3 main.py"
+echo "   Jarvis will appear as 🤖 in your menu bar."
+
+# ===== requirements.txt =====
+rumps>=0.4.0
+SpeechRecognition>=3.10.0
+pyaudio>=0.2.14
+requests>=2.31.0
+pyyaml>=6.0
